@@ -1,13 +1,13 @@
-# CLAUDE.md — QuantumBotX
+# AGENTS.md — QuantumBotX (MT5 Desktop Edition)
 
 ## Project Overview
 AI-powered modular trading bot for MetaTrader 5.
 Windows-first, Python + Flask + Tailwind CSS + Chart.js.
 Live demo validated on XM Global MT5.
 
-## Branches
-- **`main`** — MT5-only, stable, active. 4 bots running on XM demo.
-- **`refactor/universal-architecture`** — broker-agnostic (CCXT + MT5), paused.
+## Product Positioning
+- **`main`** — MT5-only, stable, active (Forex, Gold/XAUUSD, Indices). Positioned as the **Windows Desktop Edition** (IB XM/FBS & desktop license via `installer.nsi` / `quantumbotx.spec`).
+- **`refactor/universal-architecture`** — broker-agnostic (CCXT + MT5), paused/archived. Multi-user crypto SaaS development has moved to the dedicated `quantumbotx-crypto` monorepo (`quantumbotx.chrisnov.cloud`).
 
 ## Active Context (2026-06-23)
 - 4 bots running: EURUSD (MA), GBPUSD (RSI), AUDUSD (Bollinger), GOLD (Turtle)
@@ -28,14 +28,14 @@ Live demo validated on XM Global MT5.
 
 ## Critical Fixes (do not revert)
 - `find_mt5_symbol()`: broker priority MUST be guarded with `base_symbol_cleaned == 'XAUUSD'`
-- `ORDER_FILLING_FOK` → `ORDER_FILLING_IOC` for XM broker compat
-- `place_trade()`: ATR multiplier capped at max 5× SL / 10× TP
+- `ORDER_FILLING_FOK` -> `ORDER_FILLING_IOC` for XM broker compat
+- `place_trade()`: ATR multiplier capped at max 5x SL / 10x TP
 
 ## Commands
 ```bash
 source venv/Scripts/activate && python run.py  # Start app
-curl http://127.0.0.1:5000/api/health           # Check status
-curl http://127.0.0.1:5000/api/bots/status       # Bot list
+curl http://127.0.0.1:5000/api/health          # Check status
+curl http://127.0.0.1:5000/api/bots/status     # Bot list
 ```
 
 ## Docs (excluded from git)
