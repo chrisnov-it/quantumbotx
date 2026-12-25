@@ -31,8 +31,12 @@ notes, see [CHANGELOG.md](CHANGELOG.md).
 
 ## Features
 
-- MT5 account connection and symbol validation.
+- MT5 account connection, symbol validation, and thread-safe auto-reconnect.
 - Live bot management for MT5 instruments.
+- Execution hardening and risk guards: auto-detected filling mode (`IOC` first
+  for XM compatibility), slippage deviation, broker `stops_level` validation,
+  min-volume risk guard, per-instrument spread guard, break-even SL, and
+  account-level daily loss / max-position circuit breakers.
 - Strategy parameter forms and beginner-friendly defaults.
 - Historical data download from MT5.
 - Realistic backtesting with ATR-based risk management, spread/slippage
@@ -109,6 +113,20 @@ notes, see [CHANGELOG.md](CHANGELOG.md).
    MT5_SERVER=your_broker_server
    SECRET_KEY=change_me
    DB_NAME=bots.db
+   ```
+
+   Optional execution safety overrides (defaults shown in `.env.example`):
+
+   ```env
+   MT5_DEVIATION_POINTS=20
+   MAX_MIN_VOLUME_RISK_MULTIPLIER=2.0
+   MAX_SPREAD_FOREX=40
+   MAX_SPREAD_GOLD=80
+   MAX_SPREAD_INDICES=150
+   MAX_SPREAD_CRYPTO=500
+   MAX_SPREAD_DEFAULT=60
+   MAX_DAILY_LOSS_PERCENT=5.0
+   MAX_OPEN_POSITIONS=5
    ```
 
 6. Initialize local database schema (first run):
@@ -190,6 +208,12 @@ python testing/validate_all_strategies.py
 ## Testing Policy
 
 Public-safe tests and diagnostics belong in `testing/`.
+
+Run offline execution-hardening smoke tests (no MT5 terminal required):
+
+```bash
+python testing/test_execution_hardening.py
+```
 
 Local account-specific scripts, broker diagnostics, recovery scripts, logs, and
 anything with private account context belong in `testing_private/`, which is
