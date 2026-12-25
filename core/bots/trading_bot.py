@@ -1,13 +1,14 @@
 # core/bots/trading_bot.py - VERSI GABUNGAN FINAL
 
+import os
 import threading
 import time
 import logging
-from datetime import datetime
+from datetime import datetime, timezone
 import MetaTrader5 as mt5
 from core.strategies.strategy_map import resolve_strategy_class
-from core.mt5.trade import place_trade, close_trade
-from core.utils.mt5 import TIMEFRAME_MAP  # <-- Impor dari lokasi terpusat
+from core.mt5.trade import place_trade, close_trade, calculate_atr, get_min_stop_distance
+from core.utils.mt5 import TIMEFRAME_MAP, ensure_mt5_connected, get_todays_profit_mt5  # <-- Impor dari lokasi terpusat
 # AI Mentor Integration
 from core.db.models import log_trade_for_ai_analysis
 # Holiday and market hours management
@@ -15,6 +16,54 @@ from core.seasonal.holiday_manager import holiday_manager
 from core.strategies.index_optimizations import get_trading_hours, is_index_symbol
 
 logger = logging.getLogger(__name__)
+
+def _get_max_spread_points(symbol):
+    """Return max allowed spread (in broker points) based on instrument class."""
+    sym_upper = (symbol or "").upper()
+    if "XAU" in sym_upper or "GOLD" in sym_upper:
+        env_key, default = "MAX_SPREAD_GOLD", 80
+    elif "BTC" in sym_upper or "ETH" in sym_upper:
+        env_key, default = "MAX_SPREAD_CRYPTO", 500
+    elif is_index_symbol(sym_upper):
+        env_key, default = "MAX_SPREAD_INDICES", 150
+    elif any(pair in sym_upper for pair in ("EUR", "GBP", "USD", "JPY", "AUD", "NZD", "CAD", "CHF")):
+        env_key, default = "MAX_SPREAD_FOREX", 40
+    else:
+        env_key, default = "MAX_SPREAD_DEFAULT", 60
+
+    raw = os.getenv(env_key)
+    if raw is None or raw == "":
+        return default
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        logger.warning(f"Invalid int for {env_key}={raw!r}; using default {default}.")
+        return default
+
+
+def _get_max_daily_loss_percent():
+    """Max allowed daily loss % before circuit breaker pauses new entries (0 = disabled)."""
+    raw = os.getenv("MAX_DAILY_LOSS_PERCENT")
+    if raw is None or raw == "":
+        return 5.0
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        logger.warning(f"Invalid float for MAX_DAILY_LOSS_PERCENT={raw!r}; using default 5.0.")
+        return 5.0
+
+
+def _get_max_open_positions():
+    """Max concurrent open positions across account before skipping new entries (0 = disabled)."""
+    raw = os.getenv("MAX_OPEN_POSITIONS")
+    if raw is None or raw == "":
+        return 5
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        logger.warning(f"Invalid int for MAX_OPEN_POSITIONS={raw!r}; using default 5.")
+        return 5
+
 
 def _to_log_friendly(value):
     """Convert numpy scalars/containers into plain Python types for cleaner logs."""
@@ -89,6 +138,17 @@ class TradingBot(threading.Thread):
 
         while not self._stop_event.is_set():
             try:
+                # Auto-reconnect MT5 if terminal connection dropped
+                if not ensure_mt5_connected():
+                    msg = "Koneksi MT5 terputus. Menunggu auto-reconnect..."
+                    logger.warning(f"Bot {self.id} [{self.strategy_name}] - {msg}")
+                    self.last_analysis = {
+                        **self.last_analysis,
+                        "execution_status": f"MT5_DISCONNECTED: {msg}",
+                    }
+                    time.sleep(self.check_interval)
+                    continue
+
                 # Simbol sudah diverifikasi, jadi pemeriksaan ini menjadi redundan
                 # if not mt5.symbol_select(self.market_for_mt5, True): ...
 
@@ -119,46 +179,79 @@ class TradingBot(threading.Thread):
 
                 current_position = self._get_open_position()
 
-                # --- Spread Guard (check even without position) ---
+                # --- Spread Guard (configurable per instrument class) ---
                 try:
-                    symbol_info = mt5.symbol_info(self.market_for_mt5)
-                    if symbol_info and symbol_info.spread > 60:
-                        logger.info(f"Bot {self.id} [{self.strategy_name}] - Spread {symbol_info.spread} terlalu lebar. Skip entry.")
+                    max_spread = _get_max_spread_points(self.market_for_mt5)
+                    if max_spread > 0 and symbol_info and symbol_info.spread > max_spread:
+                        msg = (
+                            f"Spread {symbol_info.spread} pts terlalu lebar "
+                            f"(batas {max_spread} pts). Skip entry."
+                        )
+                        logger.info(f"Bot {self.id} [{self.strategy_name}] - {msg}")
                         if not current_position:
+                            self.last_analysis = {
+                                **self.last_analysis,
+                                "execution_status": f"SKIPPED_SPREAD: {msg}",
+                            }
                             time.sleep(self.check_interval)
                             continue
-                except Exception:
-                    pass
+                except Exception as e:
+                    logger.debug(f"Bot {self.id} - Spread guard check non-fatal: {e}")
 
                 # --- Break-even: move SL to entry when profit > 1x ATR ---
                 if current_position:
                     try:
-                        from core.utils.mt5 import get_rates_mt5
-                        atr_df = get_rates_mt5(self.market_for_mt5, self.tf_map.get(self.timeframe, mt5.TIMEFRAME_H1), 20)
-                        if atr_df is not None and len(atr_df) > 14:
-                            import pandas_ta as ta
-                            atr_val = ta.atr(atr_df['high'], atr_df['low'], atr_df['close'], length=14).iloc[-1]
-                            if atr_val and atr_val > 0:
+                        atr_val = calculate_atr(df, length=14)
+                        if atr_val and atr_val > 0:
+                            digits = symbol_info.digits
+                            min_stop_dist = get_min_stop_distance(symbol_info)
+                            new_sl = round(float(current_position.price_open), digits)
+                            tick = mt5.symbol_info_tick(self.market_for_mt5)
+                            if tick:
+                                req = None
+                                side = None
                                 if current_position.type == mt5.ORDER_TYPE_BUY:
-                                    tick = mt5.symbol_info_tick(self.market_for_mt5)
-                                    if tick:
-                                        profit = tick.bid - current_position.price_open
-                                        if profit > atr_val and current_position.sl < current_position.price_open:
-                                            req = {"action": mt5.TRADE_ACTION_SLTP, "position": current_position.ticket,
-                                                   "symbol": self.market_for_mt5, "sl": current_position.price_open,
-                                                   "tp": current_position.tp, "magic": self.id}
-                                            mt5.order_send(req)
-                                            logger.info(f"Bot {self.id} [{self.strategy_name}] - Break-even BUY di {current_position.price_open}")
+                                    profit = tick.bid - current_position.price_open
+                                    if (
+                                        profit > atr_val
+                                        and current_position.sl < new_sl
+                                        and (tick.bid - new_sl) > min_stop_dist
+                                    ):
+                                        side = "BUY"
+                                        req = {
+                                            "action": mt5.TRADE_ACTION_SLTP,
+                                            "position": current_position.ticket,
+                                            "symbol": self.market_for_mt5,
+                                            "sl": new_sl,
+                                            "tp": current_position.tp,
+                                            "magic": self.id,
+                                        }
                                 elif current_position.type == mt5.ORDER_TYPE_SELL:
-                                    tick = mt5.symbol_info_tick(self.market_for_mt5)
-                                    if tick:
-                                        profit = current_position.price_open - tick.ask
-                                        if profit > atr_val and (current_position.sl == 0 or current_position.sl > current_position.price_open):
-                                            req = {"action": mt5.TRADE_ACTION_SLTP, "position": current_position.ticket,
-                                                   "symbol": self.market_for_mt5, "sl": current_position.price_open,
-                                                   "tp": current_position.tp, "magic": self.id}
-                                            mt5.order_send(req)
-                                            logger.info(f"Bot {self.id} [{self.strategy_name}] - Break-even SELL di {current_position.price_open}")
+                                    profit = current_position.price_open - tick.ask
+                                    if (
+                                        profit > atr_val
+                                        and (current_position.sl == 0 or current_position.sl > new_sl)
+                                        and (new_sl - tick.ask) > min_stop_dist
+                                    ):
+                                        side = "SELL"
+                                        req = {
+                                            "action": mt5.TRADE_ACTION_SLTP,
+                                            "position": current_position.ticket,
+                                            "symbol": self.market_for_mt5,
+                                            "sl": new_sl,
+                                            "tp": current_position.tp,
+                                            "magic": self.id,
+                                        }
+
+                                if req is not None:
+                                    res = mt5.order_send(req)
+                                    if res is not None and res.retcode == mt5.TRADE_RETCODE_DONE:
+                                        logger.info(f"Bot {self.id} [{self.strategy_name}] - Break-even {side} di {new_sl}")
+                                    else:
+                                        err = res.comment if res is not None else mt5.last_error()
+                                        logger.warning(
+                                            f"Bot {self.id} [{self.strategy_name}] - Break-even {side} gagal di {new_sl}: {err}"
+                                        )
                     except Exception as e:
                         logger.debug(f"Bot {self.id} - Break-even check non-fatal: {e}")
 
@@ -221,8 +314,8 @@ class TradingBot(threading.Thread):
             if holiday_manager.is_trading_paused():
                 return False
             
-            # Check if it's weekend and symbol is not crypto
-            current_time = datetime.now()
+            # Check if it's weekend and symbol is not crypto (use UTC consistently)
+            current_time = datetime.now(timezone.utc)
             is_weekend = current_time.weekday() >= 5  # Saturday=5, Sunday=6
             
             # Crypto markets are always open
@@ -272,43 +365,106 @@ class TradingBot(threading.Thread):
             # Default to allowing trading if we can't determine market hours
             return True
 
+    def _check_entry_circuit_breakers(self):
+        """
+        Check account-level circuit breakers before opening a new position.
+        Returns (allowed: bool, status_message: str | None).
+        """
+        try:
+            max_daily_loss_pct = _get_max_daily_loss_percent()
+            if max_daily_loss_pct > 0:
+                account_info = mt5.account_info()  # type: ignore
+                if account_info is not None and account_info.balance > 0:
+                    realized_today = get_todays_profit_mt5()
+                    floating_pnl = float(getattr(account_info, 'profit', 0.0) or 0.0)
+                    daily_pnl = float(realized_today) + floating_pnl
+                    loss_limit = float(account_info.balance) * (max_daily_loss_pct / 100.0)
+                    if daily_pnl <= -loss_limit:
+                        msg = (
+                            f"Circuit breaker aktif: P/L harian {daily_pnl:.2f} "
+                            f"<= batas -{loss_limit:.2f} (-{max_daily_loss_pct:.1f}%)."
+                        )
+                        return False, f"CIRCUIT_BREAKER_DAILY_LOSS: {msg}"
+
+            max_positions = _get_max_open_positions()
+            if max_positions > 0:
+                open_positions = mt5.positions_get()  # type: ignore
+                count = len(open_positions) if open_positions is not None else 0
+                if count >= max_positions:
+                    msg = f"Jumlah posisi terbuka ({count}) sudah mencapai batas MAX_OPEN_POSITIONS ({max_positions})."
+                    return False, f"SKIPPED_MAX_POSITIONS: {msg}"
+        except Exception as e:
+            logger.debug(f"Bot {self.id} - Circuit breaker check non-fatal: {e}")
+
+        return True, None
+
     def _handle_trade_signal(self, signal, position):
         """Menangani sinyal trading: membuka, menutup, atau tidak melakukan apa-apa."""
         # Logika untuk sinyal BUY
         if signal == 'BUY':
-            # Jika ada posisi SELL, tutup dulu
+            # Jika ada posisi SELL, tutup dulu dan pastikan berhasil sebelum buka BUY baru
             if position and position.type == mt5.ORDER_TYPE_SELL:
                 self.log_activity('CLOSE SELL', "Menutup posisi JUAL untuk membuka posisi BELI.", is_notification=True)
-                
-                # Log untuk AI mentor analysis
                 profit_loss = position.profit if hasattr(position, 'profit') else 0
-                self._log_trade_for_ai_mentor(position, profit_loss, 'CLOSE_SELL')
-                
-                close_trade(position)
-                position = None  # Reset posisi setelah ditutup
 
-            # Jika tidak ada posisi, buka posisi BUY baru
+                close_result, close_msg = close_trade(position)
+                if close_result is None:
+                    err_msg = f"Gagal menutup posisi SELL #{position.ticket}: {close_msg}. Pembukaan BUY dibatalkan."
+                    self.log_activity('ERROR', err_msg, is_notification=True)
+                    self.last_analysis = {**self.last_analysis, "execution_status": f"CLOSE_FAILED: {close_msg}"}
+                    return
+
+                self._log_trade_for_ai_mentor(position, profit_loss, 'CLOSE_SELL')
+                position = None  # Reset posisi hanya setelah benar-benar tertutup
+
+            # Jika tidak ada posisi, cek circuit breaker lalu buka posisi BUY baru
             if not position:
+                allowed, cb_status = self._check_entry_circuit_breakers()
+                if not allowed:
+                    logger.warning(f"Bot {self.id} [{self.strategy_name}] - {cb_status}")
+                    self.last_analysis = {**self.last_analysis, "execution_status": cb_status}
+                    return
                 self.log_activity('OPEN BUY', "Membuka posisi BELI berdasarkan sinyal.", is_notification=True)
-                place_trade(self.market_for_mt5, mt5.ORDER_TYPE_BUY, self.risk_percent, self.sl_pips, self.tp_pips, self.id, self.timeframe)
+                trade_result, trade_msg = place_trade(
+                    self.market_for_mt5, mt5.ORDER_TYPE_BUY, self.risk_percent,
+                    self.sl_pips, self.tp_pips, self.id, self.timeframe
+                )
+                if trade_result is None:
+                    self.log_activity('ERROR', f"Gagal membuka posisi BUY: {trade_msg}", is_notification=True)
+                    self.last_analysis = {**self.last_analysis, "execution_status": f"OPEN_FAILED: {trade_msg}"}
 
         # Logika untuk sinyal SELL
         elif signal == 'SELL':
-            # Jika ada posisi BUY, tutup dulu
+            # Jika ada posisi BUY, tutup dulu dan pastikan berhasil sebelum buka SELL baru
             if position and position.type == mt5.ORDER_TYPE_BUY:
                 self.log_activity('CLOSE BUY', "Menutup posisi BELI untuk membuka posisi JUAL.", is_notification=True)
-                
-                # Log untuk AI mentor analysis
                 profit_loss = position.profit if hasattr(position, 'profit') else 0
-                self._log_trade_for_ai_mentor(position, profit_loss, 'CLOSE_BUY')
-                
-                close_trade(position)
-                position = None  # Reset posisi setelah ditutup
 
-            # Jika tidak ada posisi, buka posisi SELL baru
+                close_result, close_msg = close_trade(position)
+                if close_result is None:
+                    err_msg = f"Gagal menutup posisi BUY #{position.ticket}: {close_msg}. Pembukaan SELL dibatalkan."
+                    self.log_activity('ERROR', err_msg, is_notification=True)
+                    self.last_analysis = {**self.last_analysis, "execution_status": f"CLOSE_FAILED: {close_msg}"}
+                    return
+
+                self._log_trade_for_ai_mentor(position, profit_loss, 'CLOSE_BUY')
+                position = None  # Reset posisi hanya setelah benar-benar tertutup
+
+            # Jika tidak ada posisi, cek circuit breaker lalu buka posisi SELL baru
             if not position:
+                allowed, cb_status = self._check_entry_circuit_breakers()
+                if not allowed:
+                    logger.warning(f"Bot {self.id} [{self.strategy_name}] - {cb_status}")
+                    self.last_analysis = {**self.last_analysis, "execution_status": cb_status}
+                    return
                 self.log_activity('OPEN SELL', "Membuka posisi JUAL berdasarkan sinyal.", is_notification=True)
-                place_trade(self.market_for_mt5, mt5.ORDER_TYPE_SELL, self.risk_percent, self.sl_pips, self.tp_pips, self.id, self.timeframe)
+                trade_result, trade_msg = place_trade(
+                    self.market_for_mt5, mt5.ORDER_TYPE_SELL, self.risk_percent,
+                    self.sl_pips, self.tp_pips, self.id, self.timeframe
+                )
+                if trade_result is None:
+                    self.log_activity('ERROR', f"Gagal membuka posisi SELL: {trade_msg}", is_notification=True)
+                    self.last_analysis = {**self.last_analysis, "execution_status": f"OPEN_FAILED: {trade_msg}"}
     
     def _log_trade_for_ai_mentor(self, position, profit_loss, action_type):
         """Log trade data untuk analisis AI mentor"""

@@ -2,6 +2,9 @@
 
 from typing import Dict, List, Optional, Any
 from datetime import datetime, timedelta
+import os
+import threading
+import time
 import pandas as pd
 import logging
 
@@ -15,6 +18,9 @@ except ImportError as e:
     raise
 
 logger = logging.getLogger(__name__)
+
+_reconnect_lock = threading.Lock()
+_last_reconnect_attempt = 0.0
 
 # Definisikan konstanta di satu tempat
 TIMEFRAME_MAP = {
@@ -30,6 +36,54 @@ def initialize_mt5(account: int, password: str, server: str) -> bool:
         return False
     logger.info(f"Berhasil login ke MT5 ({account}) di server {server}")
     return True
+
+
+def ensure_mt5_connected(cooldown_seconds: float = 30.0) -> bool:
+    """
+    Thread-safe MT5 auto-reconnect helper.
+    Returns True if MT5 is currently connected or reconnection succeeds.
+    """
+    global _last_reconnect_attempt
+    try:
+        term = mt5.terminal_info()  # type: ignore
+        if term is not None and getattr(term, 'connected', True):
+            return True
+    except Exception:
+        pass
+
+    now = time.monotonic()
+    with _reconnect_lock:
+        # Re-check inside lock in case another bot thread already reconnected
+        try:
+            term = mt5.terminal_info()  # type: ignore
+            if term is not None and getattr(term, 'connected', True):
+                return True
+        except Exception:
+            pass
+
+        if (now - _last_reconnect_attempt) < cooldown_seconds:
+            return False
+        _last_reconnect_attempt = now
+
+        account_str = os.getenv('MT5_LOGIN')
+        password = os.getenv('MT5_PASSWORD')
+        server = os.getenv('MT5_SERVER', 'MetaQuotes-Demo')
+        if not account_str or not password:
+            logger.warning("MT5 terputus dan kredensial MT5_LOGIN/MT5_PASSWORD tidak tersedia untuk auto-reconnect.")
+            return False
+
+        try:
+            account = int(account_str)
+        except ValueError:
+            logger.warning(f"MT5_LOGIN tidak valid untuk auto-reconnect: {account_str!r}")
+            return False
+
+        logger.warning(f"MT5 terputus. Mencoba auto-reconnect ke {server}...")
+        try:
+            mt5.shutdown()  # type: ignore
+        except Exception:
+            pass
+        return initialize_mt5(account, password, server)
 
 def get_account_info_mt5() -> Optional[Dict[str, Any]]:
     """Mengambil informasi akun (saldo, equity, profit) dari MT5."""
